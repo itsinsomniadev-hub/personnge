@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Soldat Infanterie — Studio Three.js</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      overflow: hidden;
+      background: #14171b;
+      font-family: system-ui, -apple-system, sans-serif;
+      color: #e8ecf1;
+    }
+    #hud {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: rgba(18, 21, 26, 0.78);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 13px;
+    }
+    button {
+      padding: 6px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      background: #2b313a;
+      color: #e8ecf1;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      transition: background 0.15s ease;
+    }
+    button:hover { background: #3b434f; }
+    button.active { background: #6b634b; border-color: #9b906e; }
+    label { display: flex; align-items: center; gap: 6px; }
+    .badge { opacity: 0.75; font-size: 12px; margin-right: 4px; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <span class="badge" id="rig-source">Chargement…</span>
+    <button data-state="idle" class="active">Idle</button>
+    <button data-state="walk">Walk</button>
+    <button data-state="aim">Aim</button>
+    <label>Expo <input id="exposure" type="range" min="0.6" max="1.6" step="0.05" value="1.05" /></label>
+    <button id="export-glb">Export .GLB</button>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+    import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+
+    // =========================================================================
+    // 1. RIG & PBR PROCÉDURAUX
+    // =========================================================================
+    const REQUIRED_NODES = [
+      'hips', 'spine', 'head', 'helmet', 'plateCarrier',
+      'leftArm', 'rightArm', 'leftLeg', 'rightLeg', 'rifle', 'holster',
+    ];
+
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return () => {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function makeCanvas(size) {
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      return c;
+    }
+
+    function configureTexture(canvas, { colorSpace = THREE.NoColorSpace, repeat = 2 } = {}) {
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = colorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(repeat, repeat);
+      tex.anisotropy = 4;
+      return tex;
+    }
+
+    function createProceduralPBRSet(mode = 'camo', seed = 101) {
+      const size = 256;
+      const rand = mulberry32(seed);
+
+      const mapCanvas = makeCanvas(size);
+      const mapCtx = mapCanvas.getContext('2d');
+
+      const heightCanvas = makeCanvas(size);
+      const heightCtx = heightCanvas.getContext('2d');
+      heightCtx.fillStyle = '#808080';
+      heightCtx.fillRect(0, 0, size, size);
+
+      const roughCanvas = makeCanvas(size);
+      const roughCtx = roughCanvas.getContext('2d');
+
+      const aoCanvas = makeCanvas(size);
+      const aoCtx = aoCanvas.getContext('2d');
+      aoCtx.fillStyle = '#ffffff';
+      aoCtx.fillRect(0, 0, size, size);
+
+      if (mode === 'camo') {
+        mapCtx.fillStyle = '#8c7f62';
+        mapCtx.fillRect(0, 0, size, size);
+        const patches = [
+          { color: '#6f6c4f', count: 28, rx: 34, ry: 16 },
+          { color: '#a39270', count: 24, rx: 28, ry: 14 },
+          { color: '#544a3b', count: 18, rx: 22, ry: 10 },
+          { color: '#7b7658', count: 20, rx: 18, ry: 9 },
+        ];
+        for (const p of patches) {
+          mapCtx.fillStyle = p.color;
+          for (let i = 0; i < p.count; i++) {
+            mapCtx.save();
+            mapCtx.translate(rand() * size, rand() * size);
+            mapCtx.rotate(rand() * Math.PI);
+            mapCtx.beginPath();
+            mapCtx.ellipse(0, 0, p.rx * (0.5 + rand()), p.ry * (0.5 + rand()), 0, 0, Math.PI * 2);
+            mapCtx.fill();
+            mapCtx.restore();
+          }
+        }
+        for (let y = 0; y < size; y += 8) {
+          for (let x = 0; x < size; x += 8) {
+            const v = 115 + Math.floor(rand() * 28);
+            heightCtx.fillStyle = `rgb(${v},${v},${v})`;
+            heightCtx.fillRect(x, y, 7, 7);
+          }
+        }
+        roughCtx.fillStyle = 'rgb(228,228,228)';
+        roughCtx.fillRect(0, 0, size, size);
+      } else if (mode === 'molle') {
+        mapCtx.fillStyle = '#5f5748';
+        mapCtx.fillRect(0, 0, size, size);
+        roughCtx.fillStyle = 'rgb(212,212,212)';
+        roughCtx.fillRect(0, 0, size, size);
+        for (let y = 16; y < size; y += 32) {
+          mapCtx.fillStyle = '#4d463a';
+          mapCtx.fillRect(0, y, size, 12);
+          heightCtx.fillStyle = '#c8c8c8';
+          heightCtx.fillRect(0, y, size, 12);
+          aoCtx.fillStyle = '#b8b8b8';
+          aoCtx.fillRect(0, y + 12, size, 4);
+        }
+      } else if (mode === 'suede') {
+        mapCtx.fillStyle = '#9c8360';
+        mapCtx.fillRect(0, 0, size, size);
+        roughCtx.fillStyle = 'rgb(205,205,205)';
+        roughCtx.fillRect(0, 0, size, size);
+      } else {
+        mapCtx.fillStyle = '#2d3136';
+        mapCtx.fillRect(0, 0, size, size);
+        roughCtx.fillStyle = 'rgb(96,96,96)';
+        roughCtx.fillRect(0, 0, size, size);
+      }
+
+      for (let i = 0; i < 2600; i++) {
+        const x = rand() * size;
+        const y = rand() * size;
+        const d = (rand() - 0.5) * 34;
+        const h = Math.max(0, Math.min(255, 128 + d));
+        heightCtx.fillStyle = `rgb(${h},${h},${h})`;
+        heightCtx.fillRect(x, y, 2, 2);
+
+        const r = Math.max(60, Math.min(250, (mode === 'metal' ? 96 : 220) + d * 0.4));
+        roughCtx.fillStyle = `rgb(${r},${r},${r})`;
+        roughCtx.fillRect(x, y, 2, 2);
+      }
+
+      const hData = heightCtx.getImageData(0, 0, size, size).data;
+      const nCanvas = makeCanvas(size);
+      const nCtx = nCanvas.getContext('2d');
+      const nImg = nCtx.createImageData(size, size);
+      const strength = mode === 'metal' ? 1.4 : 2.6;
+
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const xm = (x - 1 + size) % size;
+          const xp = (x + 1) % size;
+          const ym = (y - 1 + size) % size;
+          const yp = (y + 1) % size;
+          const dX = (hData[(y * size + xp) * 4] - hData[(y * size + xm) * 4]) / 255;
+          const dY = (hData[(yp * size + x) * 4] - hData[(ym * size + x) * 4]) / 255;
+          let nx = -dX * strength;
+          let ny = -dY * strength;
+          let nz = 1.0;
+          const len = Math.hypot(nx, ny, nz) || 1;
+          nx /= len; ny /= len; nz /= len;
+          const idx = (y * size + x) * 4;
+          nImg.data[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+          nImg.data[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+          nImg.data[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+          nImg.data[idx + 3] = 255;
+        }
+      }
+      nCtx.putImageData(nImg, 0, 0);
+
+      const repeat = mode === 'metal' ? 1 : 2.2;
+      return {
+        map: configureTexture(mapCanvas, { colorSpace: THREE.SRGBColorSpace, repeat }),
+        normalMap: configureTexture(nCanvas, { repeat }),
+        roughnessMap: configureTexture(roughCanvas, { repeat }),
+        aoMap: configureTexture(aoCanvas, { repeat }),
+      };
+    }
+
+    function addUV2ForAO(geometry) {
+      if (!geometry.attributes.uv1 && geometry.attributes.uv) {
+        geometry.setAttribute('uv1', geometry.attributes.uv.clone());
+      }
+      return geometry;
+    }
+
+    function makePart(geometry, material, name) {
+      addUV2ForAO(geometry);
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.name = name;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    function createFallbackSoldier() {
+      const root = new THREE.Group();
+      root.name = 'soldierRoot';
+
+      const camoPBR = createProceduralPBRSet('camo', 11);
+      const mollePBR = createProceduralPBRSet('molle', 22);
+      const suedePBR = createProceduralPBRSet('suede', 33);
+      const metalPBR = createProceduralPBRSet('metal', 44);
+
+      const mats = {
+        bdu: new THREE.MeshStandardMaterial({
+          map: camoPBR.map, normalMap: camoPBR.normalMap, normalScale: new THREE.Vector2(0.8, 0.8),
+          roughnessMap: camoPBR.roughnessMap, aoMap: camoPBR.aoMap, aoMapIntensity: 0.7,
+          roughness: 0.9, metalness: 0.0,
+        }),
+        molle: new THREE.MeshStandardMaterial({
+          map: mollePBR.map, normalMap: mollePBR.normalMap, normalScale: new THREE.Vector2(1.0, 1.0),
+          roughnessMap: mollePBR.roughnessMap, aoMap: mollePBR.aoMap, roughness: 0.85, metalness: 0.05,
+        }),
+        helmetShell: new THREE.MeshPhysicalMaterial({
+          color: 0x7c7258, normalMap: mollePBR.normalMap, normalScale: new THREE.Vector2(0.45, 0.45),
+          roughness: 0.82, metalness: 0.05, clearcoat: 0.12, clearcoatRoughness: 0.7,
+        }),
+        gogglesLens: new THREE.MeshPhysicalMaterial({
+          color: 0x26323a, roughness: 0.08, metalness: 0.1,
+          clearcoat: 1.0, clearcoatRoughness: 0.05, transparent: true, opacity: 0.62,
+        }),
+        bootSuede: new THREE.MeshStandardMaterial({
+          map: suedePBR.map, normalMap: suedePBR.normalMap, roughnessMap: suedePBR.roughnessMap,
+          roughness: 0.84, metalness: 0.0,
+        }),
+        gloveDark: new THREE.MeshStandardMaterial({
+          color: 0x3b352e, normalMap: suedePBR.normalMap, roughness: 0.76, metalness: 0.08,
+        }),
+        skin: new THREE.MeshStandardMaterial({ color: 0xc69678, roughness: 0.74, metalness: 0.0 }),
+        rifleMetal: new THREE.MeshStandardMaterial({
+          map: metalPBR.map, normalMap: metalPBR.normalMap, roughnessMap: metalPBR.roughnessMap,
+          roughness: 0.36, metalness: 0.84,
+        }),
+        polymer: new THREE.MeshStandardMaterial({ color: 0x1e2124, roughness: 0.68, metalness: 0.12 }),
+      };
+
+      const hips = new THREE.Group();
+      hips.name = 'hips';
+      hips.position.set(0, 0.94, 0);
+      root.add(hips);
+      hips.add(makePart(new THREE.CapsuleGeometry(0.14, 0.08, 6, 12), mats.bdu, 'pelvisMesh'));
+      const belt = makePart(new THREE.BoxGeometry(0.42, 0.065, 0.27), mats.molle, 'beltMesh');
+      belt.position.set(0, 0.06, 0);
+      hips.add(belt);
+
+      const holster = new THREE.Group();
+      holster.name = 'holster';
+      holster.position.set(0.24, 0.01, 0.02);
+      hips.add(holster);
+      holster.add(makePart(new THREE.BoxGeometry(0.085, 0.17, 0.11), mats.bootSuede, 'holsterBody'));
+      const pistolSlide = makePart(new THREE.BoxGeometry(0.04, 0.055, 0.16), mats.rifleMetal, 'pistolSlide');
+      pistolSlide.position.set(0.01, 0.095, 0.01);
+      holster.add(pistolSlide);
+
+      const spine = new THREE.Group();
+      spine.name = 'spine';
+      spine.position.set(0, 0.1, 0);
+      hips.add(spine);
+      const torsoMesh = makePart(new THREE.CylinderGeometry(0.22, 0.18, 0.48, 14), mats.bdu, 'torsoMesh');
+      torsoMesh.scale.set(1.08, 1, 0.68);
+      torsoMesh.position.set(0, 0.24, 0);
+      spine.add(torsoMesh);
+
+      const plateCarrier = new THREE.Group();
+      plateCarrier.name = 'plateCarrier';
+      plateCarrier.position.set(0, 0.26, 0);
+      spine.add(plateCarrier);
+      const frontCarrier = makePart(new THREE.BoxGeometry(0.38, 0.34, 0.07), mats.molle, 'frontPlateCarrier');
+      frontCarrier.position.set(0, 0.02, 0.14);
+      plateCarrier.add(frontCarrier);
+      const backCarrier = makePart(new THREE.BoxGeometry(0.37, 0.36, 0.07), mats.molle, 'backPlateCarrier');
+      backCarrier.position.set(0, 0.02, -0.14);
+      plateCarrier.add(backCarrier);
+      [-0.12, -0.04, 0.04, 0.12].forEach((x, i) => {
+        const mag = makePart(new THREE.BoxGeometry(0.055, 0.13, 0.045), mats.molle, `magPouch_${i}`);
+        mag.position.set(x, -0.07, 0.185);
+        plateCarrier.add(mag);
+      });
+
+      const head = new THREE.Group();
+      head.name = 'head';
+      head.position.set(0, 0.49, 0);
+      spine.add(head);
+      const neck = makePart(new THREE.CylinderGeometry(0.068, 0.078, 0.1, 12), mats.skin, 'neckMesh');
+      neck.position.set(0, 0.04, 0);
+      head.add(neck);
+      const skull = makePart(new THREE.SphereGeometry(0.125, 16, 14), mats.skin, 'skullMesh');
+      skull.scale.set(0.92, 1.12, 1.02);
+      skull.position.set(0, 0.17, 0.01);
+      head.add(skull);
+      const earcup = makePart(new THREE.BoxGeometry(0.04, 0.085, 0.085), mats.polymer, 'comsetEarcup');
+      earcup.position.set(-0.125, 0.16, 0);
+      head.add(earcup);
+
+      const helmet = new THREE.Group();
+      helmet.name = 'helmet';
+      helmet.position.set(0, 0.19, 0.005);
+      head.add(helmet);
+      const dome = makePart(
+        new THREE.SphereGeometry(0.152, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.62),
+        mats.helmetShell, 'helmetDome'
+      );
+      dome.scale.set(1.02, 0.96, 1.08);
+      helmet.add(dome);
+      const gogglesFrame = makePart(new THREE.BoxGeometry(0.23, 0.072, 0.065), mats.polymer, 'gogglesFrame');
+      gogglesFrame.position.set(0, 0.035, 0.145);
+      helmet.add(gogglesFrame);
+      const gogglesLens = makePart(new THREE.BoxGeometry(0.2, 0.048, 0.015), mats.gogglesLens, 'gogglesLens');
+      gogglesLens.position.set(0, 0.035, 0.176);
+      helmet.add(gogglesLens);
+
+      function buildArm(side) {
+        const isLeft = side === 'left';
+        const sign = isLeft ? -1 : 1;
+        const arm = new THREE.Group();
+        arm.name = isLeft ? 'leftArm' : 'rightArm';
+        arm.position.set(sign * 0.275, 0.41, 0);
+        const upper = makePart(new THREE.CapsuleGeometry(0.062, 0.21, 6, 10), mats.bdu, `${arm.name}_upper`);
+        upper.position.set(0, -0.15, 0);
+        arm.add(upper);
+        const forearm = makePart(new THREE.CapsuleGeometry(0.054, 0.2, 6, 10), mats.bdu, `${arm.name}_forearm`);
+        forearm.position.set(0, -0.39, 0.02);
+        arm.add(forearm);
+        const glove = makePart(new THREE.BoxGeometry(0.088, 0.105, 0.095), mats.gloveDark, `${arm.name}_glove`);
+        glove.position.set(0, -0.54, 0.035);
+        arm.add(glove);
+        return arm;
+      }
+
+      spine.add(buildArm('left'));
+      spine.add(buildArm('right'));
+
+      const rifle = new THREE.Group();
+      rifle.name = 'rifle';
+      rifle.position.set(0.04, 0.24, 0.22);
+      rifle.rotation.set(0.18, 0.28, -0.68);
+      spine.add(rifle);
+      rifle.add(makePart(new THREE.BoxGeometry(0.055, 0.08, 0.46), mats.rifleMetal, 'rifleReceiver'));
+      const barrel = makePart(new THREE.CylinderGeometry(0.014, 0.016, 0.34, 10), mats.rifleMetal, 'rifleBarrel');
+      barrel.rotation.x = Math.PI / 2;
+      barrel.position.set(0, 0.01, 0.39);
+      rifle.add(barrel);
+      const stock = makePart(new THREE.BoxGeometry(0.05, 0.11, 0.22), mats.polymer, 'rifleStock');
+      stock.position.set(0, -0.02, -0.32);
+      rifle.add(stock);
+      const mag = makePart(new THREE.BoxGeometry(0.036, 0.15, 0.068), mats.polymer, 'rifleMag');
+      mag.rotation.x = 0.18;
+      mag.position.set(0, -0.1, 0.07);
+      rifle.add(mag);
+      const optic = makePart(new THREE.BoxGeometry(0.045, 0.05, 0.14), mats.rifleMetal, 'rifleOptic');
+      optic.position.set(0, 0.065, 0.03);
+      rifle.add(optic);
+
+      function buildLeg(side) {
+        const isLeft = side === 'left';
+        const sign = isLeft ? -1 : 1;
+        const leg = new THREE.Group();
+        leg.name = isLeft ? 'leftLeg' : 'rightLeg';
+        leg.position.set(sign * 0.115, -0.06, 0);
+        const thigh = makePart(new THREE.CapsuleGeometry(0.084, 0.31, 6, 12), mats.bdu, `${leg.name}_thigh`);
+        thigh.position.set(0, -0.22, 0);
+        leg.add(thigh);
+        const shin = makePart(new THREE.CapsuleGeometry(0.068, 0.28, 6, 12), mats.bdu, `${leg.name}_shin`);
+        shin.position.set(0, -0.58, 0);
+        leg.add(shin);
+        const boot = makePart(new THREE.BoxGeometry(0.135, 0.14, 0.28), mats.bootSuede, `${leg.name}_boot`);
+        boot.position.set(0, -0.81, 0.045);
+        leg.add(boot);
+        return leg;
+      }
+
+      hips.add(buildLeg('left'));
+      hips.add(buildLeg('right'));
+      return root;
+    }
+
+    function indexRigNodes(root) {
+      const nodes = {};
+      for (const key of REQUIRED_NODES) nodes[key] = null;
+      root.traverse((obj) => { if (obj.name in nodes) nodes[obj.name] = obj; });
+      return nodes;
+    }
+
+    async function loadSoldier(scene, url = './assets/soldier.glb') {
+      const dracoLoader = new DRACOLoader();
+      dracoLoader.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/libs/draco/');
+      const gltfLoader = new GLTFLoader();
+      gltfLoader.setDRACOLoader(dracoLoader);
+
+      let root, source = 'fallback', mixer = null;
+      const actions = {};
+      try {
+        const gltf = await gltfLoader.loadAsync(url);
+        root = gltf.scene;
+        source = 'glb';
+        root.traverse((obj) => {
+          if (obj.isMesh) { obj.castShadow = true; obj.receiveShadow = true; }
+        });
+        if (gltf.animations?.length) {
+          mixer = new THREE.AnimationMixer(root);
+          for (const clip of gltf.animations) {
+            actions[clip.name.toLowerCase()] = mixer.clipAction(clip);
+          }
+        }
+      } catch {
+        root = createFallbackSoldier();
+      } finally {
+        dracoLoader.dispose();
+      }
+
+      scene.add(root);
+      const rig = {
+        root, source, nodes: indexRigNodes(root), mixer, actions,
+        currentState: 'idle', activeAction: null, blendTime: 0.35, elapsed: 0,
+        baseHipsY: null, weights: { idle: 1, walk: 0, aim: 0 },
+      };
+      if (rig.nodes.hips) rig.baseHipsY = rig.nodes.hips.position.y;
+      if (mixer && Object.keys(actions).length) {
+        const initial = actions.idle || Object.values(actions)[0];
+        initial.play();
+        rig.activeAction = initial;
+      }
+      return rig;
+    }
+
+    function updateSoldier(rig, dt, state = 'idle') {
+      if (!rig) return;
+      const delta = Math.min(dt, 0.05);
+      rig.elapsed += delta;
+
+      if (rig.mixer && Object.keys(rig.actions).length) {
+        if (state !== rig.currentState) {
+          const next = rig.actions[state] || rig.actions.idle;
+          if (next && next !== rig.activeAction) {
+            next.reset().setEffectiveTimeScale(1).setEffectiveWeight(1).play();
+            if (rig.activeAction) rig.activeAction.crossFadeTo(next, rig.blendTime, true);
+            rig.activeAction = next;
+          }
+          rig.currentState = state;
+        }
+        rig.mixer.update(delta);
+        return;
+      }
+
+      rig.currentState = state;
+      const rate = 1 - Math.exp(-delta / 0.14);
+      for (const k of ['idle', 'walk', 'aim']) {
+        rig.weights[k] += ((k === state ? 1 : 0) - rig.weights[k]) * rate;
+      }
+
+      const n = rig.nodes;
+      if (!n.hips || !n.spine || !n.leftArm || !n.rightArm || !n.leftLeg || !n.rightLeg) return;
+
+      const t = rig.elapsed;
+      const baseY = rig.baseHipsY ?? n.hips.position.y;
+      const breath = Math.sin(t * 2.0);
+      const walkFreq = 5.4;
+      const walkSwing = Math.sin(t * walkFreq);
+      const walkBounce = Math.abs(Math.cos(t * walkFreq));
+      const { idle: wIdle, walk: wWalk, aim: wAim } = rig.weights;
+
+      n.hips.position.y = baseY + breath * 0.01 * wIdle + walkBounce * 0.042 * wWalk - 0.03 * wAim;
+      n.hips.rotation.y = walkSwing * 0.07 * wWalk;
+      n.spine.rotation.x = breath * 0.018 * wIdle + (0.07 + Math.cos(t * walkFreq * 2) * 0.015) * wWalk + 0.08 * wAim;
+      n.spine.rotation.y = -walkSwing * 0.09 * wWalk - 0.25 * wAim;
+
+      if (n.head) {
+        n.head.rotation.y = Math.sin(t * 0.65) * 0.05 * wIdle + 0.25 * wAim;
+        n.head.rotation.x = -0.05 * wAim;
+      }
+
+      n.leftLeg.rotation.x = walkSwing * 0.56 * wWalk - 0.12 * wAim;
+      n.rightLeg.rotation.x = -walkSwing * 0.56 * wWalk + 0.08 * wAim;
+      n.leftArm.rotation.x = (-breath * 0.02) * wIdle - walkSwing * 0.42 * wWalk - 0.95 * wAim;
+      n.leftArm.rotation.z = -0.08 - 0.18 * wAim;
+      n.rightArm.rotation.x = (-breath * 0.02) * wIdle + walkSwing * 0.36 * wWalk - 0.82 * wAim;
+      n.rightArm.rotation.z = 0.08 + 0.12 * wAim;
+
+      if (n.rifle) {
+        n.rifle.position.lerp(
+          new THREE.Vector3(
+            THREE.MathUtils.lerp(0.04, 0.14, wAim),
+            THREE.MathUtils.lerp(0.24, 0.39, wAim),
+            THREE.MathUtils.lerp(0.22, 0.38, wAim)
+          ),
+          0.25
+        );
+        n.rifle.rotation.x = THREE.MathUtils.lerp(0.18, -0.05, wAim);
+        n.rifle.rotation.y = THREE.MathUtils.lerp(0.28, 0.08, wAim);
+        n.rifle.rotation.z = THREE.MathUtils.lerp(-0.68, -0.08, wAim);
+      }
+    }
+
+    function exportDebugGLB(rig, filename = 'soldier-debug.glb') {
+      const exporter = new GLTFExporter();
+      return new Promise((resolve, reject) => {
+        exporter.parse(
+          rig.root,
+          (result) => {
+            const blob = new Blob([result], { type: 'model/gltf-binary' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            resolve(blob);
+          },
+          reject,
+          { binary: true }
+        );
+      });
+    }
+
+    // =========================================================================
+    // 2. SCÈNE STUDIO
+    // =========================================================================
+    const scene = new THREE.Scene();
+
+    const gradCanvas = document.createElement('canvas');
+    gradCanvas.width = 32;
+    gradCanvas.height = 512;
+    const gCtx = gradCanvas.getContext('2d');
+    const grad = gCtx.createLinearGradient(0, 0, 0, 512);
+    grad.addColorStop(0.0, '#14171b');
+    grad.addColorStop(0.55, '#252a30');
+    grad.addColorStop(1.0, '#1b1f24');
+    gCtx.fillStyle = grad;
+    gCtx.fillRect(0, 0, 32, 512);
+    const bgTex = new THREE.CanvasTexture(gradCanvas);
+    bgTex.colorSpace = THREE.SRGBColorSpace;
+    scene.background = bgTex;
+
+    const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.1, 60);
+    camera.position.set(1.85, 1.48, 3.35);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    document.body.appendChild(renderer.domElement);
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envRT.texture;
+    scene.environmentIntensity = 0.65;
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+    controls.target.set(0, 0.96, 0);
+    controls.minDistance = 1.3;
+    controls.maxDistance = 7.5;
+    controls.maxPolarAngle = Math.PI * 0.495;
+    controls.update();
+
+    const keyLight = new THREE.DirectionalLight(0xfff2de, 2.4);
+    keyLight.position.set(3.2, 4.4, 3.0);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(2048, 2048);
+    keyLight.shadow.camera.near = 0.5;
+    keyLight.shadow.camera.far = 14;
+    keyLight.shadow.camera.left = -2.4;
+    keyLight.shadow.camera.right = 2.4;
+    keyLight.shadow.camera.top = 2.8;
+    keyLight.shadow.camera.bottom = -1.0;
+    keyLight.shadow.bias = -0.00035;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0xaec6e6, 1.35);
+    rimLight.position.set(-2.8, 3.2, -3.2);
+    scene.add(rimLight);
+
+    const fillLight = new THREE.HemisphereLight(0xcfd8e3, 0x262420, 0.35);
+    scene.add(fillLight);
+
+    const floor = new THREE.Mesh(
+      new THREE.CircleGeometry(5.5, 64),
+      new THREE.MeshStandardMaterial({ color: 0x2a2f36, roughness: 0.94, metalness: 0.02 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    const rig = await loadSoldier(scene, './assets/soldier.glb');
+
+    let state = 'idle';
+    document.getElementById('rig-source').textContent =
+      rig.source === 'glb' ? 'GLB animé' : 'Fallback modulaire';
+
+    document.querySelectorAll('[data-state]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state = btn.dataset.state;
+        document.querySelectorAll('[data-state]').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    document.getElementById('exposure').addEventListener('input', (e) => {
+      renderer.toneMappingExposure = parseFloat(e.target.value);
+    });
+
+    document.getElementById('export-glb').addEventListener('click', () => exportDebugGLB(rig));
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      updateSoldier(rig, clock.getDelta(), state);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
